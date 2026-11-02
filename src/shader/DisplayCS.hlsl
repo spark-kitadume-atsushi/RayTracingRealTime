@@ -1,8 +1,9 @@
 // shader/DisplayCS.hlsl
-Texture2D<float4> AccumTexture              : register(t0);
+Texture2D<float4> DenoisedTexture           : register(t0);
 Texture2D<float4> HistoryTexture            : register(t1);
 Texture2D<float4> CurrentWorldPosTexture    : register(t2); // 現フレームの座標
 Texture2D<float4> PreWorldPosTexture        : register(t3); // 前フレームの座標
+Texture2D<float4> RawAccumTexture           : register(t4); // 真値の生パストレース蓄積
 
 RWTexture2D<float4> BackBuffer : register(u0);
 RWTexture2D<float4> HistoryUAV : register(u1);
@@ -36,14 +37,17 @@ void CSMain(uint3 id : SV_DispatchThreadID)
     if (id.x >= width || id.y >= height)
         return;
     
-    // 現在のレイの色（蓄積平均）
-    float3 current_color = AccumTexture[id.xy].rgb / max(1.0f, (float)TotalSamples);
-    float3 final_color = current_color;
+    // デノイズ画像と生パストレース画像の平均色
+    float3 denoised_color = DenoisedTexture[id.xy].rgb / max(1.0f, (float) TotalSamples);
+    float3 raw_color = RawAccumTexture[id.xy].rgb / max(1.0f, (float)TotalSamples);
+    
+    float3 final_color = raw_color;
 
     if (IsCameraMoving == 1)
     {
         // ---------------------------------------------------------------------
         // 【移動中】時間的再投影 (Temporal Reprojection)
+        // ノイズの少ないデノイズ画像(denoised_color)をベースに前フレーム履歴と合成
         // ---------------------------------------------------------------------
         float4 gbuffer = CurrentWorldPosTexture[id.xy];
         float3 current_pos = gbuffer.xyz;
@@ -87,29 +91,39 @@ void CSMain(uint3 id : SV_DispatchThreadID)
                 if (is_disoccluded)
                 {
                     // 遮蔽された箇所は現在色を多めにブレンド
-                    final_color = lerp(history_color, current_color, 0.5f);
+                    final_color = lerp(history_color, denoised_color, 0.5f);
                 }
                 else
                 {
                     // 同一面上：過去88%：現在12%で滑らかに維持
                     // 鏡面は残像を防ぐために過去の重みを下げて追従
                     float blend_weight = (is_specular > 0.5f) ? 0.25f : 0.12f;
-                    final_color = lerp(history_color, current_color, blend_weight);
+                    final_color = lerp(history_color, denoised_color, blend_weight);
                 }
             }
             else
             {
                 // 画面外から新たに入ってきた境界：前フレームの端の色（明るい色）と現在色を滑らかに合成
-                final_color = lerp(history_color, current_color, 0.3f);
+                final_color = lerp(history_color, denoised_color, 0.3f);
             }
+        }
+        else
+        {
+            final_color = denoised_color;
         }
     }
     else
     {
         // ---------------------------------------------------------------------
-        // 【静止中】スムーズ・ハンドオフ (クロスフェード移行)
-        // 止まった瞬間もサンプルが溜まるまでは前フレームの綺麗な履歴を活用する
+        // 【静止中】サンプル数に応じた真値へのシームレス・クロスフェード
         // ---------------------------------------------------------------------
+        const int CONVERGE_SAMPLES = 64;    // 64サンプルで100%真値パストレースへ移行
+        float denoise_weight = saturate(1.0f - (float) TotalSamples / (float)CONVERGE_SAMPLES);
+        
+        // サンプル数が溜まるにつれてデノイズ画像から真値 raw_colorへ滑らかにバトンタッチ
+        float3 current_stage_color = lerp(raw_color, denoised_color, denoise_weight);
+        
+        // 止まった瞬間のハンドオフ
         const int HANDOFF_SAMPLES = 32; // 32サンプルに達するまでクロスフェード
         if (TotalSamples < HANDOFF_SAMPLES)
         {
@@ -118,12 +132,12 @@ void CSMain(uint3 id : SV_DispatchThreadID)
             
             // サンプル数が増えるにつれて現在のフレームへの比率を徐々に100%へ引き上げる
             float blend_to_current = (float) TotalSamples / (float) HANDOFF_SAMPLES;
-            final_color = lerp(history_color, current_color, blend_to_current);
+            final_color = lerp(history_color, current_stage_color, blend_to_current);
         }
         else
         {
             // 32サンプル異常たまったら完全な静止画蓄積へ移行
-            final_color = current_color;
+            final_color = current_stage_color;
         }
     }
     

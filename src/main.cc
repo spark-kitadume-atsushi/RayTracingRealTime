@@ -1262,9 +1262,10 @@ struct DisplayBufferData {
 
 // DenoniseCS用の定数バッファ
 struct DenoiseBufferData {
-    int total_samples;
-    int is_camera_moving;
-    float pad[2];
+    int     total_samples;
+    int     is_camera_moving;
+    int     step_size;  // 1,2,4
+    float   pad;
 };
 
 int run_realtime_renderer(const SceneConfig& sc) {
@@ -1437,13 +1438,15 @@ int run_realtime_renderer(const SceneConfig& sc) {
     CheckHR(device->CreateUnorderedAccessView(normalTexture.Get(), nullptr, &normalUAV));
     CheckHR(device->CreateShaderResourceView(normalTexture.Get(), nullptr, &normalSRV));
 
-    // デノイズ済みテクスチャ
-    ComPtr<ID3D11Texture2D> denoisedTexture;
-    ComPtr<ID3D11UnorderedAccessView> denoisedUAV;
-    ComPtr<ID3D11ShaderResourceView> denoisedSRV;
-    CheckHR(device->CreateTexture2D(&accumDesc, nullptr, &denoisedTexture));
-    CheckHR(device->CreateUnorderedAccessView(denoisedTexture.Get(), nullptr, &denoisedUAV));
-    CheckHR(device->CreateShaderResourceView(denoisedTexture.Get(), nullptr, &denoisedSRV));
+    // デノイズ用Ping-Pongテクスチャ（2枚作成）
+    ComPtr<ID3D11Texture2D> denoiseTextures[2];
+    ComPtr<ID3D11UnorderedAccessView> denoiseUAVs[2];
+    ComPtr<ID3D11ShaderResourceView> denoiseSRVs[2];
+    for (int i = 0; i < 2; i++) {
+        CheckHR(device->CreateTexture2D(&accumDesc, nullptr, &denoiseTextures[i]));
+        CheckHR(device->CreateUnorderedAccessView(denoiseTextures[i].Get(), nullptr, &denoiseUAVs[i]));
+        CheckHR(device->CreateShaderResourceView(denoiseTextures[i].Get(), nullptr, &denoiseSRVs[i]));
+    }
 
     // 6. 定数バッファの作成
     CameraBufferData cbData = {};
@@ -1630,28 +1633,44 @@ int run_realtime_renderer(const SceneConfig& sc) {
         total_accum_samples += samples_per_frame;
 
         // =====================================================================
-        // Pass 1.5:空間クロスバイラテラルフィルタ (DenoiseCS)
+        // Pass 1.5:A-Trous 多段ウェーブレットフィルタ(DenoiseCS)
         // =====================================================================
-        denoiseData.total_samples = total_accum_samples;
-        denoiseData.is_camera_moving = camera_moved ? 1: 0;
-        context->UpdateSubresource(denoiseBuffer.Get(), 0, nullptr, &denoiseData, 0, 0);
-
         context->CSSetShader(denoiseShader.Get(), nullptr, 0);
-        // t0: Accum(生光量), t1: WorldPos(座標), t2: Normal(法線・アルベド)
-        ID3D11ShaderResourceView* denoiseSrvs[] = { accumSRV.Get(), worldPosSRVs[history_write_idx].Get(), normalSRV.Get() };
-        context->CSSetShaderResources(0, 3, denoiseSrvs);
         ID3D11Buffer* denoiseCbs[] = { denoiseBuffer.Get() };
         context->CSSetConstantBuffers(0, 1, denoiseCbs);
-        ID3D11UnorderedAccessView* denoiseUavs[] = { denoisedUAV.Get() };
-        context->CSSetUnorderedAccessViews(0,1, denoiseUavs, nullptr);
 
-        context->Dispatch(dispatchX, dispatchY, 1);
+        const int ATROUS_ITERATIONS = 3;    // step = 1, 2, 4 (実質17×17範囲)
+        int step_sizes[3] = { 1, 2, 4 };
+        int current_src = 0;
+        int current_dst = 0;
 
-        // リソース解除
-        ID3D11ShaderResourceView* nullSrvs3[] = { nullptr,nullptr,nullptr };
-        context->CSSetShaderResources(0, 3, nullSrvs3);
-        ID3D11UnorderedAccessView* nullUAVs1[] = { nullptr };
-        context->CSSetUnorderedAccessViews(0, 1, nullUAVs1, nullptr);
+        for (int iter = 0; iter < ATROUS_ITERATIONS; ++iter) {
+            denoiseData.total_samples = total_accum_samples;
+            denoiseData.is_camera_moving = camera_moved ? 1 : 0;
+            denoiseData.step_size = step_sizes[iter];
+            context->UpdateSubresource(denoiseBuffer.Get(), 0, nullptr, &denoiseData, 0, 0);
+
+            // 初回反復の入力はPass1のaccumSRV、以降は直前の反復結果テクスチャ
+            ID3D11ShaderResourceView* inputColorSRV = (iter == 0) ? accumSRV.Get(): denoiseSRVs[current_src].Get();
+            current_dst = iter % 2; // iter 0 -> dst 0 , iter 1 -> dst1, iter 2 -> dst 0
+
+            // t0: 入力カラー, t1: WorldPos, t2: Normal
+            ID3D11ShaderResourceView* denoiseSrvs[] = { inputColorSRV, worldPosSRVs[history_write_idx].Get(), normalSRV.Get() };
+            context->CSSetShaderResources(0, 3, denoiseSrvs);
+
+            ID3D11UnorderedAccessView* denoiseUavs[] = { denoiseUAVs[current_dst].Get() };
+            context->CSSetUnorderedAccessViews(0, 1, denoiseUavs, nullptr);
+
+            context->Dispatch(dispatchX, dispatchY, 1);
+
+            // リソース解除（反復間の D3D Hazard 防止）
+            ID3D11ShaderResourceView* nullSrvs3[] = { nullptr, nullptr, nullptr, nullptr };
+            context->CSSetShaderResources(0, 3, nullSrvs3);
+            ID3D11UnorderedAccessView* nullUavs1[] = { nullptr };
+            context->CSSetUnorderedAccessViews(0, 1, nullUavs1, nullptr);
+
+            current_src = current_dst;
+        }
 
         // =====================================================================
         // Pass 2:トーンマップ&画面転送（DisplayCS）
@@ -1663,15 +1682,16 @@ int run_realtime_renderer(const SceneConfig& sc) {
 
         context->CSSetShader(displayShader.Get(), nullptr, 0);
 
-        // SRV にデノイズ済みのSRVを渡す。新旧両方の座標テクスチャを渡す
-        // t0: Denoised, t1: History(過去色), t2: 現フレーム座標, t3: 前フレーム座標
+        // 【修正】t0: デノイズ画像, t1: 履歴, t2: 現座標, t3: 前座標, t4: 生蓄積(真値)
+        // 最終反復の出力テクスチャ(denoiseSRVs[current_dst]）を渡す
         ID3D11ShaderResourceView* dispSrvs[] = {
-            denoisedSRV.Get(),  // accumSRVからdenoisedSRVへ
+            denoiseSRVs[current_dst].Get(),
             historySRVs[history_read_idx].Get(),
             worldPosSRVs[history_write_idx].Get(),
-            worldPosSRVs[history_read_idx].Get()
+            worldPosSRVs[history_read_idx].Get(),
+            accumSRV.Get()
         };
-        context->CSSetShaderResources(0, 4, dispSrvs);
+        context->CSSetShaderResources(0, 5, dispSrvs);
 
         ID3D11Buffer* dispCbs[] = { displayBuffer.Get() };
         context->CSSetConstantBuffers(0, 1, dispCbs);
@@ -1684,8 +1704,8 @@ int run_realtime_renderer(const SceneConfig& sc) {
         context->Dispatch(dispatchX, dispatchY, 1);
 
         // リソース解除
-        ID3D11ShaderResourceView* nullSrvs4[] = { nullptr, nullptr , nullptr, nullptr };
-        context->CSSetShaderResources(0, 4, nullSrvs4);
+        ID3D11ShaderResourceView* nullSrvs5[] = { nullptr, nullptr , nullptr, nullptr, nullptr };
+        context->CSSetShaderResources(0, 5, nullSrvs5);
         ID3D11UnorderedAccessView* nullUAVs2[] = { nullptr, nullptr };
         context->CSSetUnorderedAccessViews(0, 2, nullUAVs2, nullptr);
 

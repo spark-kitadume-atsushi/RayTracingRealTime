@@ -9,8 +9,12 @@ cbuffer DenoiseBuffer : register(b0)
 {
     int TotalSamples;
     int IsCameraMoving;
-    float2 Pad;
+    int StepSize;      // 1,2,4(A-Trousサンプリング間隔)
+    float Pad;
 }
+
+// B3-スプライン5タップ 1次元カーネル[1/16, 1/4, 3/8, 1/4, 1 /16]
+static const float kernel_1d[5] = { 0.0625f, 0.25f, 0.375f, 0.25f, 0.0625f };
 
 float calc_albedo(float3 alb)
 {
@@ -31,21 +35,21 @@ void CSMain(uint3 id : SV_DispatchThreadID)
     
     float4 g_pos = WorldPosTexture[id.xy];
     float3 pos0 = g_pos.xyz;
-    float spec0 = g_pos.w;      // 1.0:鏡/ガラス, 0.0:ディフューズ
+    float spec0 = g_pos.w;              // 1.0:鏡/ガラス, 0.0:ディフューズ
     
-    float4 g_norm = NormalTexture[id.xy];
-    float3 norm0   = g_norm.xyz;
-    float lum0 = g_norm.w;      // アルベド輝度
+    float4 g_norm   = NormalTexture[id.xy];
+    float3 norm0    = g_norm.xyz;
+    float  lum0     = g_norm.w;         // アルベド輝度
     
-    // 鏡・ガラス球は像が複雑なためフィルタ半径を絞る
-    int radius = (spec0 > 0.5f) ? 1 : 2;    // ディフューズ面は5x5、鏡面は3x3
+    // 鏡面・ガラスもステップ拡大を許可し、鏡の奥の反射像もデノイズする
+    int effective_step = StepSize;
+    int radius = 2;                // 5x5
 
     float3 accum_color = float3(0.0f, 0.0f, 0.0f);
     float accum_weight = 0.0f;
     
-    // フィルタパラメータ
-    const float sigma_spatial = 1.4f;
-    const float sigma_plane = 0.04f;    // 平面からのずれ許容値(4cm)
+    // ステップが広がるにつれて平面の許容誤差をスケール（ステップ4では16cmまで許容）
+    float sigma_plane = 0.04f * float(effective_step);
     
     [unroll]
     for (int dy = -2; dy <= 2; ++dy)
@@ -56,21 +60,22 @@ void CSMain(uint3 id : SV_DispatchThreadID)
             if (abs(dx) > radius || abs(dy) > radius)
                 continue;
             
-            int2 sample_coord = clamp(int2(id.xy) + int2(dx, dy), int2(0, 0), int2(width - 1, height - 1));
+            // A-Trous サンプリング座標（穴あきサンプリング）
+            int2 offset = int2(dx, dy) * effective_step;
+            int2 sample_coord = clamp(int2(id.xy) + offset, int2(0, 0), int2(width - 1, height - 1));
             
             // クランプ済みの色を使用
             float3 c_i = ColorTexture[sample_coord].rgb;
             float4 p_i = WorldPosTexture[sample_coord];
             float4 n_i = NormalTexture[sample_coord];
 
-            // 1.空間距離重み（中心に近いほど強い）
-            float dist_sq = float(dx * dx + dy * dy);
-            float w_spatial = exp(-dist_sq / (2.0f * sigma_spatial * sigma_spatial));
+            // 1.B3-スプライン 2次元カーネル重み
+            float w_spatial = kernel_1d[dx + 2] * kernel_1d[dy + 2];
             
-            // 2.法線内積重み（面の向きが異なる場合は遮断）
+            // 2.法線内積重み（面の向きが異なる境界を保護）
             float normal_dot = max(0.0f, dot(norm0, n_i.xyz));
             float w_normal = pow(normal_dot, 32.0f);
-            
+
             // 3.平面距離重み（接平面から浮いている場合は遮断）
             float plane_dist = abs(dot(norm0, p_i.xyz - pos0));
             float w_plane = exp(-plane_dist / sigma_plane);
@@ -83,15 +88,9 @@ void CSMain(uint3 id : SV_DispatchThreadID)
             // 5. 鏡面・非鏡面の一致度重み
             float spec_diff = abs(spec0 - p_i.w);
             float w_spec = exp(-spec_diff / 0.2f);
-            
-            // 6.輝度差に応じた相対重み
-            // 孤立した強烈な交点が周囲に四角いブロックとして張り付くのを禁止
-            float sample_lum = calc_albedo(c_i);
-            float lum_ratio = abs(center_lum - sample_lum) / max(0.1f, max(center_lum, sample_lum));
-            float w_lum = exp(-lum_ratio * 0.5f);
 
-            // 総合重み
-            float weight = w_spatial * w_normal * w_plane * w_albedo * w_spec * w_lum;
+            // 幾何防壁のみで境界を守る（乱数で跳ねる生カラー輝度比は除外）
+            float weight = w_spatial * w_normal * w_plane * w_albedo * w_spec;
             
             accum_color += c_i * weight;
             accum_weight += weight;
