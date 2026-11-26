@@ -1269,12 +1269,22 @@ struct DenoiseBufferData {
 };
 
 int run_realtime_renderer(const SceneConfig& sc) {
+
+    // 表示解像度（ウィンドウバッファ）
+    UINT display_width = sc.image_width;
+    UINT display_height = sc.image_height;
+
+    // 内部レンダリング解像度（0.7倍でピクセル数約半分、計算負荷を約50%削減）
+    const float render_scale = 0.7f;
+    UINT render_width = static_cast<UINT>(display_width * render_scale);
+    UINT render_height = static_cast<UINT>(display_height * render_scale);
+
     // 1.Win32 ウィンドウの作成
     HINSTANCE hInstance = GetModuleHandle(nullptr);
     WNDCLASSEXW wc = { sizeof(WNDCLASSEXW), CS_CLASSDC, WndProc, 0, 0, hInstance, nullptr, nullptr,  nullptr,  nullptr, L"RayTracerWindowClass", nullptr };
     RegisterClassExW(&wc);
 
-    RECT wr = { 0,0,(LONG)sc.image_width, (LONG)sc.image_height };
+    RECT wr = { 0,0,(LONG)display_width, (LONG)display_height };
     AdjustWindowRect(&wr, WS_OVERLAPPEDWINDOW, FALSE);
 
     HWND hWnd = CreateWindowW(
@@ -1290,8 +1300,8 @@ int run_realtime_renderer(const SceneConfig& sc) {
     // 2. DirectX 11 デバイスとスワップチェインの作成
     DXGI_SWAP_CHAIN_DESC sd = {};
     sd.BufferCount = 1;
-    sd.BufferDesc.Width = sc.image_width;
-    sd.BufferDesc.Height = sc.image_height;
+    sd.BufferDesc.Width = display_width;
+    sd.BufferDesc.Height = display_height;
     sd.BufferDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
     sd.BufferDesc.RefreshRate.Numerator = 60;
     sd.BufferDesc.RefreshRate.Denominator = 1;
@@ -1390,6 +1400,24 @@ int run_realtime_renderer(const SceneConfig& sc) {
     ComPtr<ID3D11SamplerState> linearSampler;
     CheckHR(device->CreateSamplerState(&sampDesc, &linearSampler));
 
+    // 5.テクスチャバッファの作成
+    //（A）内部レンダリング解像度テクスチャ記述子（RenderWidth x RenderHeight）
+    D3D11_TEXTURE2D_DESC renderTexDesc = {};
+    renderTexDesc.Width = render_width;
+    renderTexDesc.Height = render_height;
+    renderTexDesc.MipLevels = 1;
+    renderTexDesc.ArraySize = 1;
+    renderTexDesc.Format = DXGI_FORMAT_R32G32B32A32_FLOAT;
+    renderTexDesc.SampleDesc.Count = 1;
+    renderTexDesc.Usage = D3D11_USAGE_DEFAULT;
+    renderTexDesc.BindFlags = D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_SHADER_RESOURCE;
+
+    //（B）表示解像度テクスチャ記述子（DisplayWidth x DisplayHeight）
+    D3D11_TEXTURE2D_DESC displayTexDesc = renderTexDesc;
+    displayTexDesc.Width = display_width;
+    displayTexDesc.Height = display_height;
+
+/*
     // 5.蓄積テクスチャ（AccumTexture:UAVかつSRVとして使用）
     D3D11_TEXTURE2D_DESC accumDesc = {};
     accumDesc.Width = sc.image_width;
@@ -1400,30 +1428,22 @@ int run_realtime_renderer(const SceneConfig& sc) {
     accumDesc.SampleDesc.Count = 1;
     accumDesc.Usage = D3D11_USAGE_DEFAULT;
     accumDesc.BindFlags = D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_SHADER_RESOURCE;
+*/
 
-    // 蓄積テクスチャ
+    // 蓄積テクスチャ（レンダリング解像度）
     ComPtr<ID3D11Texture2D> accumTexture;
     ComPtr<ID3D11UnorderedAccessView> accumUAV;
     ComPtr<ID3D11ShaderResourceView> accumSRV;
-    CheckHR(device->CreateTexture2D(&accumDesc, nullptr, &accumTexture));
+    CheckHR(device->CreateTexture2D(&renderTexDesc, nullptr, &accumTexture));
     CheckHR(device->CreateUnorderedAccessView(accumTexture.Get(), nullptr, &accumUAV));
     CheckHR(device->CreateShaderResourceView(accumTexture.Get(), nullptr, &accumSRV));
 
-    // 履歴バッファ（History）と座標バッファ（WorldPos）を2枚作成
-    ComPtr<ID3D11Texture2D> historyTextures[2];
-    ComPtr<ID3D11ShaderResourceView> historySRVs[2];
-    ComPtr<ID3D11UnorderedAccessView> historyUAVs[2];
-
+    // 座標バッファ（レンダリング解像度：2枚）
     ComPtr<ID3D11Texture2D> worldPosTextures[2];
     ComPtr<ID3D11ShaderResourceView> worldPosSRVs[2];
     ComPtr<ID3D11UnorderedAccessView> worldPosUAVs[2];
-
     for (int i = 0; i < 2; i++) {
-        CheckHR(device->CreateTexture2D(&accumDesc, nullptr, &historyTextures[i]));
-        CheckHR(device->CreateShaderResourceView(historyTextures[i].Get(), nullptr, &historySRVs[i]));
-        CheckHR(device->CreateUnorderedAccessView(historyTextures[i].Get(), nullptr, &historyUAVs[i]));
-
-        CheckHR(device->CreateTexture2D(&accumDesc, nullptr, &worldPosTextures[i]));
+        CheckHR(device->CreateTexture2D(&renderTexDesc, nullptr, &worldPosTextures[i]));
         CheckHR(device->CreateShaderResourceView(worldPosTextures[i].Get(), nullptr, &worldPosSRVs[i]));
         CheckHR(device->CreateUnorderedAccessView(worldPosTextures[i].Get(), nullptr, &worldPosUAVs[i]));
     }
@@ -1434,7 +1454,7 @@ int run_realtime_renderer(const SceneConfig& sc) {
     ComPtr<ID3D11Texture2D> normalTexture;
     ComPtr<ID3D11UnorderedAccessView> normalUAV;
     ComPtr<ID3D11ShaderResourceView> normalSRV;
-    CheckHR(device->CreateTexture2D(&accumDesc, nullptr, &normalTexture));
+    CheckHR(device->CreateTexture2D(&renderTexDesc, nullptr, &normalTexture));
     CheckHR(device->CreateUnorderedAccessView(normalTexture.Get(), nullptr, &normalUAV));
     CheckHR(device->CreateShaderResourceView(normalTexture.Get(), nullptr, &normalSRV));
 
@@ -1443,9 +1463,20 @@ int run_realtime_renderer(const SceneConfig& sc) {
     ComPtr<ID3D11UnorderedAccessView> denoiseUAVs[2];
     ComPtr<ID3D11ShaderResourceView> denoiseSRVs[2];
     for (int i = 0; i < 2; i++) {
-        CheckHR(device->CreateTexture2D(&accumDesc, nullptr, &denoiseTextures[i]));
+        CheckHR(device->CreateTexture2D(&renderTexDesc, nullptr, &denoiseTextures[i]));
         CheckHR(device->CreateUnorderedAccessView(denoiseTextures[i].Get(), nullptr, &denoiseUAVs[i]));
         CheckHR(device->CreateShaderResourceView(denoiseTextures[i].Get(), nullptr, &denoiseSRVs[i]));
+    }
+
+    // 【重要】時間的履歴バッファ（表示解像度：2枚）
+    // TAAUによって高解像度のまま蓄積し、精細管を復元する
+    ComPtr<ID3D11Texture2D> historyTextures[2];
+    ComPtr<ID3D11ShaderResourceView> historySRVs[2];
+    ComPtr<ID3D11UnorderedAccessView> historyUAVs[2];
+    for (int i = 0; i < 2; i++) {
+        CheckHR(device->CreateTexture2D(&displayTexDesc, nullptr, &historyTextures[i]));
+        CheckHR(device->CreateShaderResourceView(historyTextures[i].Get(), nullptr, &historySRVs[i]));
+        CheckHR(device->CreateUnorderedAccessView(historyTextures[i].Get(), nullptr, &historyUAVs[i]));
     }
 
     // 6. 定数バッファの作成
@@ -1483,12 +1514,15 @@ int run_realtime_renderer(const SceneConfig& sc) {
     camera.defocus_angle = sc.defocus_angle;
     camera.focus_dist = sc.focus_dist;
 
-    UINT dispatchX = (sc.image_width + 15) / 16;
-    UINT dispatchY = (sc.image_height + 15) / 16;
+    // レンダリング用と表示用のディスパッチスレッドグループ数を分離
+    UINT rendererDispatchX = (render_width + 15) / 16;
+    UINT rendererDispatchY = (render_height + 15) / 16;
+    UINT displayDispatchX = (display_width + 15) / 16;
+    UINT displayDispatchY = (display_height + 15) / 16;
 
     int pass_index = 0;
     int total_accum_samples = 0;
-    const int samples_per_frame = 2;     // リアルタイム性重視で1フレームあたり1サンプル
+    const int samples_per_frame = 3;     // リアルタイム性重視で1フレームあたり1サンプル
     
     auto last_time = std::chrono::high_resolution_clock::now();
     int fps_frame_count = 0;
@@ -1522,7 +1556,7 @@ int run_realtime_renderer(const SceneConfig& sc) {
         fps_frame_count++;
         if (fps_timer >= 0.5) {
             double fps = fps_frame_count / fps_timer;
-            std::string title = "Real-Time Ray Tracer | Samples: " + std::to_string(total_accum_samples) + " | " + std::to_string((int)fps) + " FPS";
+            std::string title = "Real-Time Ray Tracer | Samples: " + std::to_string(total_accum_samples) + " | " + std::to_string((int)fps) + " FPS | Render: " + std::to_string(render_width) + "x" + std::to_string(render_height) + " -> " + std::to_string(display_width) + "x" +std::to_string(display_height);
             SetWindowTextA(hWnd, title.c_str());
             fps_timer = 0.0f;
             fps_frame_count = 0;
@@ -1564,7 +1598,7 @@ int run_realtime_renderer(const SceneConfig& sc) {
         vec3 eye(camera.pos.x(), camera.pos.y(), camera.pos.z());
         vec3 center = eye + fwd;
         mat4 view = look_at_matrix(eye, center, vec3(0, 1, 0));
-        mat4 proj = perspective_matrix(camera.vfov, (double)sc.image_width / sc.image_height, 0.1, 1000.0);
+        mat4 proj = perspective_matrix(camera.vfov, (double)display_width / display_height, 0.1, 1000.0);
         view_proj_current = multiply_matrix(view, proj);
 
         // カメラが動いたら蓄積リセット
@@ -1573,13 +1607,13 @@ int run_realtime_renderer(const SceneConfig& sc) {
             total_accum_samples = 0;
         }
 
-        // カメラ定数バッファの再計算
-        auto image_width = static_cast<double>(sc.image_width);
-        auto image_height = static_cast<double>(sc.image_height);
+        // 【重要】カメラ定数バッファの再計算（レンダリング解像度を基準にレイを作成）
+        auto r_w = static_cast<double>(render_width);
+        auto r_h = static_cast<double>(render_height);
         auto theta = degrees_to_radians(camera.vfov);
         auto h = std::tan(theta / 2.0);
         auto viewport_height = 2.0 * h * camera.focus_dist;
-        auto viewport_width = viewport_height * (image_width / image_height);
+        auto viewport_width = viewport_height * (r_w / r_h);
 
         auto w = -camera.get_forward();
         auto u = unit_vector(cross(vec3(0, 1, 0), w));
@@ -1588,8 +1622,8 @@ int run_realtime_renderer(const SceneConfig& sc) {
         auto viewport_u = viewport_width * u;
         auto viewport_v = viewport_height * -v;
 
-        auto pixel_delta_u = viewport_u / image_width;
-        auto pixel_delta_v = viewport_v / image_height;
+        auto pixel_delta_u = viewport_u / r_w;
+        auto pixel_delta_v = viewport_v / r_h;
 
         auto viewport_upper_left = camera.pos - (camera.focus_dist * w) - viewport_u / 2.0 - viewport_v / 2.0;
         auto pixel00_loc = viewport_upper_left + 0.5 * (pixel_delta_u + pixel_delta_v);
@@ -1623,7 +1657,7 @@ int run_realtime_renderer(const SceneConfig& sc) {
         ID3D11UnorderedAccessView* rayUavs[] = { accumUAV.Get(), worldPosUAVs[history_write_idx].Get(), normalUAV.Get() };
         context->CSSetUnorderedAccessViews(0, 3, rayUavs, nullptr);
 
-        context->Dispatch(dispatchX, dispatchY, 1);
+        context->Dispatch(rendererDispatchX, rendererDispatchY, 1);
 
         // UAVアンバインド (3スロット)
         ID3D11UnorderedAccessView* nullUAVs3[] = { nullptr, nullptr, nullptr };
@@ -1661,7 +1695,7 @@ int run_realtime_renderer(const SceneConfig& sc) {
             ID3D11UnorderedAccessView* denoiseUavs[] = { denoiseUAVs[current_dst].Get() };
             context->CSSetUnorderedAccessViews(0, 1, denoiseUavs, nullptr);
 
-            context->Dispatch(dispatchX, dispatchY, 1);
+            context->Dispatch(rendererDispatchX, rendererDispatchY, 1);
 
             // リソース解除（反復間の D3D Hazard 防止）
             ID3D11ShaderResourceView* nullSrvs3[] = { nullptr, nullptr, nullptr, nullptr };
@@ -1701,7 +1735,7 @@ int run_realtime_renderer(const SceneConfig& sc) {
         ID3D11UnorderedAccessView* dispUavs[] = { backBufferUAV.Get(), historyUAVs[history_write_idx].Get()};
         context->CSSetUnorderedAccessViews(0, 2, dispUavs, nullptr);
 
-        context->Dispatch(dispatchX, dispatchY, 1);
+        context->Dispatch(displayDispatchX, displayDispatchY, 1);
 
         // リソース解除
         ID3D11ShaderResourceView* nullSrvs5[] = { nullptr, nullptr , nullptr, nullptr, nullptr };

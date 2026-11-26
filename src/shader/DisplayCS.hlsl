@@ -37,9 +37,12 @@ void CSMain(uint3 id : SV_DispatchThreadID)
     if (id.x >= width || id.y >= height)
         return;
     
-    // デノイズ画像と生パストレース画像の平均色
-    float3 denoised_color = DenoisedTexture[id.xy].rgb / max(1.0f, (float) TotalSamples);
-    float3 raw_color = RawAccumTexture[id.xy].rgb / max(1.0f, (float)TotalSamples);
+    // 表示ピクセル中央の正規化UV座標[0,1]
+    float2 uv = (float2(id.xy) + 0.5f) / float2(width, height);
+    
+    // 【TAAU】低解像度のデノイズ画像と生蓄積画像をバイリニア補間でアップサンプリング
+    float3 denoised_color = DenoisedTexture.SampleLevel(LinearSampler, uv, 0).rgb / max(1.0f, (float)TotalSamples);
+    float3 raw_color = RawAccumTexture.SampleLevel(LinearSampler, uv, 0).rgb / max(1.0f, (float)TotalSamples);
     
     float3 final_color = raw_color;
 
@@ -47,9 +50,14 @@ void CSMain(uint3 id : SV_DispatchThreadID)
     {
         // ---------------------------------------------------------------------
         // 【移動中】時間的再投影 (Temporal Reprojection)
-        // ノイズの少ないデノイズ画像(denoised_color)をベースに前フレーム履歴と合成
         // ---------------------------------------------------------------------
-        float4 gbuffer = CurrentWorldPosTexture[id.xy];
+        // レンダリング解像度テクスチャから最近傍でG-Bufferを取得
+        // (WorldPosをバイリニア補間すると境界で中間の浮遊座標が発生するためSamplerを使用しない)
+        uint r_width, r_height;
+        CurrentWorldPosTexture.GetDimensions(r_width, r_height);
+        int2 r_pixel = clamp(int2(uv * float2(r_width, r_height)), int2(0, 0), int2(r_width - 1, r_height - 1));
+        
+        float4 gbuffer = CurrentWorldPosTexture[r_pixel];
         float3 current_pos = gbuffer.xyz;
         float is_specular = gbuffer.w;      // 1.0:鏡/ガラス, 0.0:床/ディフューズ球
         
@@ -73,16 +81,17 @@ void CSMain(uint3 id : SV_DispatchThreadID)
             // 画面内に収まっている場合のみ過去の色を取得
             if (prev_uv.x >= 0.0f && prev_uv.x <= 1.0f && prev_uv.y >= 0.0f && prev_uv.y <= 1.0f)
             {
-                // 過去フレームの色を取得
-                float3 history_color = HistoryTexture.SampleLevel(LinearSampler, prev_uv, 0).rgb;
-
+                // 前フレームのレンダリング解像度座標を取得して幾何遮蔽判定
+                uint pr_width, pr_height;
+                PreWorldPosTexture.GetDimensions(pr_width, pr_height);
+                
                 // ----------------------------------------------------
                 // 幾何距離による遮蔽判定
                 // 再投影先のピクセルが持っていた前フレームのワールド座標を取得
                 // 前フレーム座標との幾何遮蔽判定（角での補間崩れを防ぐためLoadで最近傍取得）
                 // ----------------------------------------------------
-                int2 prev_pixel = clamp(int2(prev_uv * float2(width, height)), int2(0, 0), int2(width - 1, height - 1));
-                float3 prev_history_pos = PreWorldPosTexture.Load(int3(prev_pixel, 0)).xyz;
+                int2 prev_r_pixel = clamp(int2(prev_uv * float2(pr_width, pr_height)), int2(0, 0), int2(pr_width - 1, pr_height -1));
+                float3 prev_history_pos = PreWorldPosTexture[prev_r_pixel].xyz;
                 
                 // 物体の裏から別の物体が現れたか（距離差が大きいか）を判定
                 float pos_diff = length(current_pos - prev_history_pos);
@@ -114,6 +123,8 @@ void CSMain(uint3 id : SV_DispatchThreadID)
     }
     else
     {
+        // ここまで
+        
         // ---------------------------------------------------------------------
         // 【静止中】サンプル数に応じた真値へのシームレス・クロスフェード
         // ---------------------------------------------------------------------
