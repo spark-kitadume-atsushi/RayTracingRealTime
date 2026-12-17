@@ -553,6 +553,93 @@ float3 sample_light_targets(float3 origin, inout uint rng)
         return normalize(quad_sample_direction(Quads[prim_idx], origin, rng));
 }
 
+// シェーディング点（origin, shading_normal）から有効に寄与し得る光源かを判定
+bool is_light_target_valid(int slot, float3 origin, float3 shading_normal)
+{
+    int type = LightTargetData[slot].x;
+    int prim_idx = LightTargetData[slot].y;
+    
+    if (type == 0) // Shapre
+    {
+        Sphere s = Spheres[prim_idx];
+        float3 to_center = s.center - origin;
+        // 球の内部・表面からの自己サンプリングを除外
+        if (dot(to_center, to_center) <= s.radius * s.radius * 1.0001f)
+            return false;
+        // 球全体がシェーディング接平面の下側にある場合は除外
+        if (dot(to_center, shading_normal) + s.radius <= 1e-4f)
+            return false;
+        return true;
+    }
+    else // Quad
+    {
+        Quad q = Quads[prim_idx];
+        // 1. 片面発光（front_face）の裏面・同一平面からのサンプリングを除外（天井面の死にサンプル防止）
+        if (dot(origin - q.Q, q.normal) <= 1e-3f)
+            return false;
+
+        // 2. 四角形の全4頂点がシェーディング接平面の下側にある場合は除外（球体下部等の死にサンプル防止）
+        float d0 = dot(q.Q - origin, shading_normal);
+        float du = dot(q.u, shading_normal);
+        float dv = dot(q.v, shading_normal);
+        float max_corner_dot = d0 + max(0.0f, du) + max(0.0f, dv);
+        if (max_corner_dot <= 1e-4f)
+            return false;
+
+        return true;
+    }
+}
+
+// 有効な光源マスクの中から一様ランダムに1つ選んでサンプリング方向を生成
+float3 sample_active_light_targets(float3 origin, uint active_mask, int active_count, inout uint rng)
+{
+    int target_rank = min((int) (rand_float(rng) * (float) active_count), active_count - 1);
+    int current_rank = 0;
+    
+    [unroll]
+    for (int i = 0; i < MAX_LIGHT_TARGETS; ++i)
+    {
+        if ((active_mask & (1u << i)) != 0u)
+        {
+            if (current_rank == target_rank)
+            {
+                int type = LightTargetData[i].x;
+                int prim_idx = LightTargetData[i].y;
+                if (type == 0)
+                    return sphere_sample_direction(Spheres[prim_idx], origin, rng);
+                else
+                    return normalize(quad_sample_direction(Quads[prim_idx], origin, rng));
+            }
+            current_rank++;
+        }
+    }
+    
+    return float3(0.0f, 1.0f, 0.0f);
+}
+
+// 有効な光源マスク全体に対する平均PDF値を評価
+float active_light_targets_pdf_value(float3 origin, float3 direction, uint active_mask, int active_count)
+{
+    if (active_count <= 0)
+        return 0.0f;
+
+    float sum_pdf = 0.0f;
+    [unroll]
+    for (int i = 0; i < MAX_LIGHT_TARGETS; ++i)
+    {
+        if ((active_mask & (1u << i)) != 0u)
+        {
+            int type = LightTargetData[i].x;
+            int prim_idx = LightTargetData[i].y;
+            if (type == 0)
+                sum_pdf += sphere_pdf_value(Spheres[prim_idx], origin, direction);
+            else
+                sum_pdf += quad_pdf_value(Quads[prim_idx], origin, direction);
+        }
+    }
+    return sum_pdf / (float) active_count;
+}
+
 // 生成された方向に対するターゲット全体の平均PDF値を計算
 float light_targets_pdf_value(float3 origin, float3 direction)
 {
@@ -910,7 +997,11 @@ void CSMain(uint3 id : SV_DispatchThreadID)
 
         float3 throughput = float3(1.0f, 1.0f, 1.0f);
         float3 sample_color = float3(0.0f, 0.0f, 0.0f);
-
+        bool is_stochastic_path = false;    // 拡散・屈折・荒い金属などの確率論的散乱を経由したか
+        
+        // 確率的パス（間接光・コースティックス）の1ヒットあたり最大許容輝度（ホタルノイズ抑制）
+        static const float MAX_INDIRECT_LUMINANCE = 6.0f;
+        
         // 反復パストレース（再帰の代わりにループを使用
         for (int bounce = 0; bounce < MaxDepth; ++bounce)
         {
@@ -929,8 +1020,18 @@ void CSMain(uint3 id : SV_DispatchThreadID)
                     is_first_hit_specular = (rec.mat.type == 1 || rec.mat.type == 2);
                 }
                 
-                // マテリアルの発光成分を加算
-                sample_color += throughput * emitted(rec);
+                // マテリアルの発光成分を加算（純鏡面経由の照明はクランプせず、確率的パスのみスパイクを抑制）
+                float3 emit_contrib = throughput * emitted(rec);
+                if (is_stochastic_path)
+                {
+                    float emit_lum = dot(emit_contrib, float3(0.299f, 0.587f, 0.114f));
+                    if (emit_lum > MAX_INDIRECT_LUMINANCE)
+                    {
+                        emit_contrib *= (MAX_INDIRECT_LUMINANCE / emit_lum);
+                    }
+                }
+
+                sample_color += emit_contrib;
                 
                 ScatterRecord srec;
                 if (!scatter(cur_ray, rec, rng, srec))
@@ -947,31 +1048,44 @@ void CSMain(uint3 id : SV_DispatchThreadID)
                 else
                 {
                     // ----------------------------------------------------
-                    // モンテカルロ積分: throughput *= (BRDF * cos(θ)) / PDF
+                    // モンテカルロ積分（有効光源フィルタリング付き混合PDF）: throughput *= (BRDF * cos(θ)) / PDF
                     // ----------------------------------------------------
                     float3 outward_dir = rec.front_face ? rec.normal : -rec.normal;
+                    float next_origin = rec.p + outward_dir * normal_buffer;
                     ONB onb = build_onb(outward_dir);
                     
-                    float3 scattered_dir;
+                    // このシェーディング店から有効な光源のみを抽出
+                    uint active_mask = 0;
+                    int active_count = 0;
+                    [unroll]
+                    for (int li = 0; li < MAX_LIGHT_TARGETS; ++li)
+                    {
+                        if (li < NumLightTargets && is_light_target_valid(li, next_origin, outward_dir))
+                        {
+                            active_mask |= (1u << li);
+                            active_count++;
+                        }
+                    }
                     
                     // 1.散乱方向の生成（50%の確率で光源をサンプリング）
-                    if (NumLightTargets >= 0 && rand_float(rng) < 0.5f)
+                    float3 scattered_dir;
+                    if (active_count > 0 && rand_float(rng) < 0.5f)
                     {
-                        scattered_dir = sample_light_targets(rec.p, rng);
+                        scattered_dir = sample_active_light_targets(next_origin, active_mask, active_count, rng);
                     }
                     else
                     {
                         float3 local_dir = random_cosine_direction(rng);
                         scattered_dir = normalize(onb_local(onb, local_dir));
                     }
-                    
+
                     // 2.混合PDF値の計算（両方の確率密度を重み付け合算）
                     float p_cosine = max(0.0f, dot(outward_dir, scattered_dir) / PI);
                     float pdf_val = p_cosine;
 
-                    if (NumLightTargets > 0)
+                    if (active_count > 0)
                     {
-                        float p_light = light_targets_pdf_value(rec.p, scattered_dir);
+                        float p_light = active_light_targets_pdf_value(next_origin, scattered_dir, active_mask, active_count);
                         pdf_val = 0.5f * p_cosine + 0.5f * p_light;
                     }
                     
@@ -992,17 +1106,25 @@ void CSMain(uint3 id : SV_DispatchThreadID)
                     }
                 }
                 
+                // 完全鏡面（Metal かつ粗さ 0）以外の散乱を経由したら確率的パスとマーク
+                bool is_pure_mirror = (rec.mat.type == 1) && (rec.mat.param <= 1e-4f);
+                if (!is_pure_mirror)
+                {
+                    is_stochastic_path = true;
+                }
+                
                 // ----------------------------------------------------
                 // ロシアンルーレット (Russian Roulette) による動的枝刈り
                 // ----------------------------------------------------
                 // 最初の3バウンスは主照明や直接反射を確実に捉えるため無条件に通過させる
-                if (bounce >= 3)
+                if (is_stochastic_path && bounce >= 3)
                 {
                     // 現在の光の最大チャンネル成分を生存確率とする
                     float p_rr = max(throughput.r, max(throughput.g, throughput.b));
 
                     // 生存確率が極端に低くなった場合の重み爆発（ホタルノイズ）を防ぐクランプ
-                    p_rr = clamp(p_rr, 0.005f, 0.95f);
+                    // 最小生存確率を0.05f（最大20倍）に引き上げて重み爆発を阻止
+                    p_rr = clamp(p_rr, 0.05f, 0.95f);
                     
                     // サイコロを降って脱落判定
                     if (rand_float(rng) > p_rr)
@@ -1018,21 +1140,25 @@ void CSMain(uint3 id : SV_DispatchThreadID)
             else
             {
                 // 空に到達
+                float3 bg = BackgroundColor;
                 if (BackgroundColor.x < 0.0f)
                 {
                     float a = 0.5f * (cur_ray.direction.y + 1.0f);
-                    float3 sky_color = lerp(float3(1.0f, 1.0f, 1.0f), float3(0.5f, 0.7f, 1.0f), a);
-                    sample_color += throughput * sky_color; 
+                    bg = lerp(float3(1.0f, 1.0f, 1.0f), float3(0.5f, 0.7f, 1.0f), a);
                 }
-                else
+                float3 sky_contrib = throughput * bg;
+                if (is_stochastic_path)
                 {
-                    // 指定された背景色
-                    sample_color += throughput * BackgroundColor;
+                    float sky_lum = dot(sky_contrib, float3(0.299f, 0.587f, 0.114f));
+                    if (sky_lum > MAX_INDIRECT_LUMINANCE)
+                    {
+                        sky_contrib *= (MAX_INDIRECT_LUMINANCE / sky_lum);
+                    }
                 }
+                sample_color += sky_contrib;
                 break;
             }
         }
-        pass_color += sample_color;
     }
 
     // 初回パスなら0、2回目以降は前回の蓄積値を読みだして加算

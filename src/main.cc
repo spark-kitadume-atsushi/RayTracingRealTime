@@ -675,7 +675,7 @@ SceneConfig scene_mirror_house(int level) {
     sc.vup = vec3(0, 1, 0);
     sc.background = color(0, 0, 0); // 密室のため背景色は見えません
 
-    sc.defocus_angle = 0.3; // わずかなボケ（0.2〜0.5程度）
+    sc.defocus_angle = 0;   // 【変更】0.3 -> 0.0（合わせ鏡の奥のピンボケとレンズ分散を解消）
     sc.focus_dist = 3.5;    // 手前のガラス球・青球あたりにピントを合わせる
 
     // マテリアル定義
@@ -1274,8 +1274,8 @@ int run_realtime_renderer(const SceneConfig& sc) {
     UINT display_width = sc.image_width;
     UINT display_height = sc.image_height;
 
-    // 内部レンダリング解像度（0.7倍でピクセル数約半分、計算負荷を約50%削減）
-    const float render_scale = 0.7f;
+    // 【変更】0.7f -> 1.0f（ネイティブ解像度で描画し、バイリニア拡大ボケを根絶）
+    const float render_scale = 1.0f;
     UINT render_width = static_cast<UINT>(display_width * render_scale);
     UINT render_height = static_cast<UINT>(display_height * render_scale);
 
@@ -1488,7 +1488,14 @@ int run_realtime_renderer(const SceneConfig& sc) {
     int target_count = 0;
     for (size_t i = 0; i < sc.quads.size() && target_count < 4; ++i) {
         if (sc.quads[i].mat.type == 3) {
-            cbData.light_target_data[target_count][0] = 1;
+            cbData.light_target_data[target_count][0] = 1;  // 1:Quad
+            cbData.light_target_data[target_count][1] = static_cast<int>(i);
+            target_count++;
+        }
+    }
+    for (size_t i = 0; i < sc.spheres.size() && target_count < 4; ++i) {
+        if (sc.spheres[i].mat.type == 3) {
+            cbData.light_target_data[target_count][0] = 0; // 0: Sphere
             cbData.light_target_data[target_count][1] = static_cast<int>(i);
             target_count++;
         }
@@ -1522,7 +1529,15 @@ int run_realtime_renderer(const SceneConfig& sc) {
 
     int pass_index = 0;
     int total_accum_samples = 0;
-    const int samples_per_frame = 3;     // リアルタイム性重視で1フレームあたり1サンプル
+    int current_dst = 0; // 【追加】whileループの外側で宣言・保持する
+
+    //【変更】移動・静止状態に応じた適応型SPPパラメータ
+    const int samples_moving        = 1;    // 移動中
+    const int samples_converging    = 2;    // 停止直後の収束ブースト
+    const int samples_converged     = 1;    // 256サンプル到達後の定常蓄積
+    const int boost_until_samples   = 256;
+    const int max_accum_samples     = sc.total_samples; // 1000サンプルで計算完了・休止
+    //const int samples_per_frame = 3;     // リアルタイム性重視で1フレームあたり1サンプル
     
     auto last_time = std::chrono::high_resolution_clock::now();
     int fps_frame_count = 0;
@@ -1607,6 +1622,14 @@ int run_realtime_renderer(const SceneConfig& sc) {
             total_accum_samples = 0;
         }
 
+        // 【追加】カメラ状態に応じたフレーム単位SPPの決定
+        int current_samples_per_frame = samples_moving;
+        if (!camera_moved) {
+            current_samples_per_frame = (total_accum_samples < boost_until_samples)
+                ? samples_converging
+                : samples_converged;
+        }
+
         // 【重要】カメラ定数バッファの再計算（レンダリング解像度を基準にレイを作成）
         auto r_w = static_cast<double>(render_width);
         auto r_h = static_cast<double>(render_height);
@@ -1639,71 +1662,74 @@ int run_realtime_renderer(const SceneConfig& sc) {
         defocus_disk_u.copy_to(cbData.defocus_disk_u);
         defocus_disk_v.copy_to(cbData.defocus_disk_v);
         cbData.pass_index = pass_index;
-        cbData.samples_this_pass = samples_per_frame;
+        cbData.samples_this_pass = current_samples_per_frame;
 
         context->UpdateSubresource(cameraBuffer.Get(), 0, nullptr, &cbData, 0, 0);
 
-        // =====================================================================
-        // Pass 1:レイトレーシング計算（RayTracingCS）
-        // =====================================================================
-        context->CSSetShader(rayShader.Get(), nullptr, 0);
-        ID3D11ShaderResourceView* srvs[] = { sphereSRV.Get(), bvhSRV.Get(), imageSRV.Get(), quadSRV.Get(), volSRV.Get() };
-        context->CSSetShaderResources(0, 5, srvs);
-        ID3D11Buffer* cbs[] = { cameraBuffer.Get() };
-        context->CSSetConstantBuffers(0, 1, cbs);
+        if (total_accum_samples < max_accum_samples) {
+            // =====================================================================
+            // Pass 1:レイトレーシング計算（RayTracingCS）
+            // =====================================================================
+            context->CSSetShader(rayShader.Get(), nullptr, 0);
+            ID3D11ShaderResourceView* srvs[] = { sphereSRV.Get(), bvhSRV.Get(), imageSRV.Get(), quadSRV.Get(), volSRV.Get() };
+            context->CSSetShaderResources(0, 5, srvs);
+            ID3D11Buffer* cbs[] = { cameraBuffer.Get() };
+            context->CSSetConstantBuffers(0, 1, cbs);
 
-        // 現在フレームの書き込み先として worldPosUAVs[history_write_idx] を渡す
-        // u0: Accum, u1: WorldPos, u2: Normal
-        ID3D11UnorderedAccessView* rayUavs[] = { accumUAV.Get(), worldPosUAVs[history_write_idx].Get(), normalUAV.Get() };
-        context->CSSetUnorderedAccessViews(0, 3, rayUavs, nullptr);
-
-        context->Dispatch(rendererDispatchX, rendererDispatchY, 1);
-
-        // UAVアンバインド (3スロット)
-        ID3D11UnorderedAccessView* nullUAVs3[] = { nullptr, nullptr, nullptr };
-        context->CSSetUnorderedAccessViews(0, 3, nullUAVs3, nullptr);
-
-        pass_index++;
-        total_accum_samples += samples_per_frame;
-
-        // =====================================================================
-        // Pass 1.5:A-Trous 多段ウェーブレットフィルタ(DenoiseCS)
-        // =====================================================================
-        context->CSSetShader(denoiseShader.Get(), nullptr, 0);
-        ID3D11Buffer* denoiseCbs[] = { denoiseBuffer.Get() };
-        context->CSSetConstantBuffers(0, 1, denoiseCbs);
-
-        const int ATROUS_ITERATIONS = 3;    // step = 1, 2, 4 (実質17×17範囲)
-        int step_sizes[3] = { 1, 2, 4 };
-        int current_src = 0;
-        int current_dst = 0;
-
-        for (int iter = 0; iter < ATROUS_ITERATIONS; ++iter) {
-            denoiseData.total_samples = total_accum_samples;
-            denoiseData.is_camera_moving = camera_moved ? 1 : 0;
-            denoiseData.step_size = step_sizes[iter];
-            context->UpdateSubresource(denoiseBuffer.Get(), 0, nullptr, &denoiseData, 0, 0);
-
-            // 初回反復の入力はPass1のaccumSRV、以降は直前の反復結果テクスチャ
-            ID3D11ShaderResourceView* inputColorSRV = (iter == 0) ? accumSRV.Get(): denoiseSRVs[current_src].Get();
-            current_dst = iter % 2; // iter 0 -> dst 0 , iter 1 -> dst1, iter 2 -> dst 0
-
-            // t0: 入力カラー, t1: WorldPos, t2: Normal
-            ID3D11ShaderResourceView* denoiseSrvs[] = { inputColorSRV, worldPosSRVs[history_write_idx].Get(), normalSRV.Get() };
-            context->CSSetShaderResources(0, 3, denoiseSrvs);
-
-            ID3D11UnorderedAccessView* denoiseUavs[] = { denoiseUAVs[current_dst].Get() };
-            context->CSSetUnorderedAccessViews(0, 1, denoiseUavs, nullptr);
+            // 現在フレームの書き込み先として worldPosUAVs[history_write_idx] を渡す
+            // u0: Accum, u1: WorldPos, u2: Normal
+            ID3D11UnorderedAccessView* rayUavs[] = { accumUAV.Get(), worldPosUAVs[history_write_idx].Get(), normalUAV.Get() };
+            context->CSSetUnorderedAccessViews(0, 3, rayUavs, nullptr);
 
             context->Dispatch(rendererDispatchX, rendererDispatchY, 1);
 
-            // リソース解除（反復間の D3D Hazard 防止）
-            ID3D11ShaderResourceView* nullSrvs3[] = { nullptr, nullptr, nullptr, nullptr };
-            context->CSSetShaderResources(0, 3, nullSrvs3);
-            ID3D11UnorderedAccessView* nullUavs1[] = { nullptr };
-            context->CSSetUnorderedAccessViews(0, 1, nullUavs1, nullptr);
+            // UAVアンバインド (3スロット)
+            ID3D11UnorderedAccessView* nullUAVs3[] = { nullptr, nullptr, nullptr };
+            context->CSSetUnorderedAccessViews(0, 3, nullUAVs3, nullptr);
 
-            current_src = current_dst;
+            pass_index++;
+            total_accum_samples += current_samples_per_frame;
+
+            // =====================================================================
+            // Pass 1.5:A-Trous 多段ウェーブレットフィルタ(DenoiseCS)
+            // =====================================================================
+            context->CSSetShader(denoiseShader.Get(), nullptr, 0);
+            ID3D11Buffer* denoiseCbs[] = { denoiseBuffer.Get() };
+            context->CSSetConstantBuffers(0, 1, denoiseCbs);
+
+            // 【変更】移動中は2反復(step=1,2)に抑えて過度な平滑化と負荷を軽減、静止中は3反復(step=1,2,4)
+            const int active_actrous_iterations = camera_moved ? 2 : 3;// step = 1, 2, 4 (実質17×17範囲)
+            int step_sizes[3] = { 1, 2, 4 };
+            int current_src = 0;
+            // ※ここにあった「int current_dst = 0;」を削除
+
+            for (int iter = 0; iter < active_actrous_iterations; ++iter) {
+                denoiseData.total_samples = total_accum_samples;
+                denoiseData.is_camera_moving = camera_moved ? 1 : 0;
+                denoiseData.step_size = step_sizes[iter];
+                context->UpdateSubresource(denoiseBuffer.Get(), 0, nullptr, &denoiseData, 0, 0);
+
+                // 初回反復の入力はPass1のaccumSRV、以降は直前の反復結果テクスチャ
+                ID3D11ShaderResourceView* inputColorSRV = (iter == 0) ? accumSRV.Get() : denoiseSRVs[current_src].Get();
+                current_dst = iter % 2; // iter 0 -> dst 0 , iter 1 -> dst1, iter 2 -> dst 0
+
+                // t0: 入力カラー, t1: WorldPos, t2: Normal
+                ID3D11ShaderResourceView* denoiseSrvs[] = { inputColorSRV, worldPosSRVs[history_write_idx].Get(), normalSRV.Get() };
+                context->CSSetShaderResources(0, 3, denoiseSrvs);
+
+                ID3D11UnorderedAccessView* denoiseUavs[] = { denoiseUAVs[current_dst].Get() };
+                context->CSSetUnorderedAccessViews(0, 1, denoiseUavs, nullptr);
+
+                context->Dispatch(rendererDispatchX, rendererDispatchY, 1);
+
+                // リソース解除（反復間の D3D Hazard 防止）
+                ID3D11ShaderResourceView* nullSrvs3[] = { nullptr, nullptr, nullptr, nullptr };
+                context->CSSetShaderResources(0, 3, nullSrvs3);
+                ID3D11UnorderedAccessView* nullUavs1[] = { nullptr };
+                context->CSSetUnorderedAccessViews(0, 1, nullUavs1, nullptr);
+
+                current_src = current_dst;
+            }
         }
 
         // =====================================================================
